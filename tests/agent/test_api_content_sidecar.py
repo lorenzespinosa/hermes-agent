@@ -85,6 +85,60 @@ class TestSessionDbSidecar:
         finally:
             db.close()
 
+    def test_structured_sidecar_round_trips_for_multimodal_afk_context(
+        self, tmp_path
+    ):
+        db = self._open(tmp_path)
+        sent = [
+            {"type": "text", "text": "describe this"},
+            {"type": "text", "text": "AFK at receipt time"},
+        ]
+        try:
+            db.append_message(
+                "s1",
+                "user",
+                content=[{"type": "text", "text": "describe this"}],
+                api_content=sent,
+            )
+
+            loaded = db.get_messages_as_conversation("s1")[0]
+            assert loaded["api_content"] == sent
+            assert isinstance(loaded["api_content"], list)
+        finally:
+            db.close()
+
+    def test_marker_prefixed_string_sidecar_round_trips_verbatim(self, tmp_path):
+        db = self._open(tmp_path)
+        sent = '\x00json:[{"type":"text","text":"looks structured"}]'
+        try:
+            db.append_message(
+                "s1", "user", content="clean authored content", api_content=sent
+            )
+
+            loaded = db.get_messages_as_conversation("s1")[0]
+            assert isinstance(loaded["api_content"], str)
+            assert loaded["api_content"].encode("utf-8") == sent.encode("utf-8")
+        finally:
+            db.close()
+
+    def test_legacy_structured_sidecar_remains_readable(self, tmp_path):
+        db = self._open(tmp_path)
+        legacy = [{"type": "text", "text": "legacy sidecar"}]
+        try:
+            message_id = db.append_message("s1", "user", content="placeholder")
+            assert db._conn is not None
+            db._conn.execute(
+                "UPDATE messages SET api_content = ? WHERE id = ?",
+                (SessionDB._CONTENT_JSON_PREFIX + json.dumps(legacy), message_id),
+            )
+            db._conn.commit()
+
+            loaded = db.get_messages_as_conversation("s1")[0]
+            assert loaded["api_content"] == legacy
+            assert isinstance(loaded["api_content"], list)
+        finally:
+            db.close()
+
 
 
 class TestAutoMigration:
@@ -545,6 +599,52 @@ class TestWireInvariant:
         # And the new current-turn message got its own injection + sidecar.
         current = _user_messages(_chat_requests(handler)[0])[-1]
         assert current["content"] == "second question\n\nPLUGIN-CTX"
+
+    def test_afk_transition_is_restart_safe_without_mutating_prompt_prefix(
+        self, wire_env
+    ):
+        from agent import afk
+
+        make_agent, handler, db, sid = wire_env
+        committed = afk.mark_afk("private reason")
+        assert committed.transitioned_at is not None
+
+        agent1 = make_agent()
+        with patch("agent.title_generator.maybe_auto_title"):
+            agent1.run_conversation(
+                "first question", conversation_history=[], task_id="t1"
+            )
+        first_request = _chat_requests(handler)[0]
+        first_current = _user_messages(first_request)[-1]["content"]
+        first_system = [
+            message for message in first_request["messages"] if message["role"] == "system"
+        ]
+        first_tools = first_request.get("tools")
+
+        assert committed.transitioned_at in first_current
+        assert "private reason" not in first_current
+
+        history = db.get_messages_as_conversation(sid)
+        afk.mark_returned()
+        handler.captured_requests = []
+
+        agent2 = make_agent()
+        with patch("agent.title_generator.maybe_auto_title"):
+            agent2.run_conversation(
+                "second question", conversation_history=history, task_id="t2"
+            )
+        second_request = _chat_requests(handler)[0]
+        second_current = _user_messages(second_request)[-1]["content"]
+        second_system = [
+            message
+            for message in second_request["messages"]
+            if message["role"] == "system"
+        ]
+
+        assert second_current == "second question\n\nPLUGIN-CTX"
+        assert second_system == first_system
+        assert second_request.get("tools") == first_tools
+        assert afk.read_status().is_afk is False
 
 
 # ---------------------------------------------------------------------------

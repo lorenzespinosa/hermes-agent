@@ -328,6 +328,45 @@ render as interactive buttons. When buttons can't be delivered and
 Hermes falls back to a text prompt, the prompt instructs you to reply
 with `!approve` / `!deny` — the form that works inside threads.
 
+### Marking yourself AFK
+
+AFK is available only to an explicitly configured gateway administrator. It is
+machine-global, so the same state is visible to every session and profile on
+this Hermes installation, including another named profile such as Jelly. That
+visibility carries status only and does not add tools, permissions, or approval
+authority.
+
+Use these exact Slack forms inside a thread:
+
+```text
+!afk
+!afk on
+!afk on lunch
+!afk status
+!afk off
+!afk back
+!afk return
+```
+
+Outside a thread, use `/hermes afk ...`. Commands are case-insensitive and
+normalize surrounding or repeated whitespace. Unsupported arguments show usage
+and change nothing.
+
+The engage or return reply is generated only after the machine-global state was
+written and read back. A separate status query reads that same persisted
+record. AFK survives gateway restarts. Code updates that add, change, revert, or
+remove the command do require one gateway restart because handlers load when
+the process starts.
+
+While AFK, approval prompts are denied without notifying you. Existing pending
+requests are denied, and a stale answer cannot become approval after AFK was
+recorded. Root-resolution, write, permission, or committed-read-back failures
+report an unknown status rather than claiming success. A present but unreadable
+or corrupt record is treated as AFK with unknown metadata.
+
+See [AFK Operations](/reference/afk-operations) for administrator configuration,
+persisted-state details, restart verification, and the exact rollback procedure.
+
 ### Slash replies are ephemeral
 
 Replies to a native slash command (e.g. `/status`, `/help`) are delivered

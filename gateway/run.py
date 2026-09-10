@@ -16465,6 +16465,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 "approve": self._handle_approve_command,
                 "deny": self._handle_deny_command,
                 "pause": self._handle_pause_command,
+                "afk": self._handle_afk_command,
                 "agents": self._handle_agents_command,
                 "background": self._handle_background_command,
                 "kanban": self._handle_kanban_command,
@@ -17580,10 +17581,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     command = event.get_command()
                     _cmd_def = _resolve_cmd(command) if command else None
                     canonical = _cmd_def.name if _cmd_def else command
+                    if canonical and is_gateway_known_command(canonical):
+                        _denied = self._check_slash_access(source, canonical)
+                        if _denied is not None:
+                            return _denied
                     break
 
         if canonical == "pause":
             return await self._handle_pause_command(event)
+
+        if canonical == "afk":
+            return await self._handle_afk_command(event)
 
         if canonical == "new":
             if await asyncio.to_thread(self._is_telegram_topic_root_lobby, source):
@@ -21226,10 +21234,27 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         ``enabled=False`` and this method always returns None.
         """
         from gateway.slash_access import policy_for_source as _policy_for_source
+        from hermes_cli.commands import resolve_command as _resolve_command
 
         if not canonical_cmd:
             return None
         policy = _policy_for_source(self.config, source)
+        command_def = _resolve_command(canonical_cmd)
+        if command_def is not None and command_def.admin_only:
+            if policy.enabled and policy.is_admin(source.user_id):
+                return None
+            logger.info(
+                "Admin-only slash command /%s denied for %s:%s because no "
+                "explicit scope admin authorization matched",
+                canonical_cmd,
+                source.platform.value if source.platform else "?",
+                source.user_id,
+            )
+            return (
+                f"⛔ /{canonical_cmd} requires an explicitly configured "
+                "gateway administrator. Configure allow_admin_from for DMs "
+                "or group_allow_admin_from for groups/channels."
+            )
         if not policy.enabled or policy.can_run(source.user_id, canonical_cmd):
             return None
         logger.info(

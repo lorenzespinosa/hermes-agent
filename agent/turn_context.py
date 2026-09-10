@@ -24,6 +24,7 @@ move-and-name refactor with no semantic change.
 
 from __future__ import annotations
 
+import copy
 import logging
 import threading
 import time
@@ -55,12 +56,14 @@ def compose_user_api_content(
     content: Any,
     ext_prefetch_cache: str,
     plugin_user_context: str,
-) -> Optional[str]:
+    afk_user_context: str = "",
+) -> Optional[Any]:
     """Compose the API-bound content of the current turn's user message.
 
-    Sources: memory-manager prefetch + ``pre_llm_call`` plugin context with
-    target="user_message" (the default). Both are appended to the *API copy*
-    of the user message only — the stored content stays clean.
+    Sources: memory-manager prefetch, ``pre_llm_call`` plugin context with
+    target="user_message" (the default), and the machine-global availability
+    note read for this turn. They are appended to the *API copy* only — the
+    stored content stays clean.
 
     This is the single source of that composition. The prologue stamps the
     result onto the live message as ``api_content`` (persisted alongside the
@@ -69,9 +72,18 @@ def compose_user_api_content(
     from the bytes on the wire — which is the whole prompt-cache invariant:
     what turn N sends must be what turn N+1 replays.
 
-    Returns ``None`` when nothing is injected (multimodal/non-string content,
-    or no ephemeral context), meaning the message is sent as-is.
+    AFK is the only volatile injection supported for multimodal content. It is
+    appended to a deep-cloned API list so neither caller-owned nor durable
+    content is mutated.
+
+    Returns ``None`` when nothing is injected, meaning the message is sent as-is.
     """
+    if isinstance(content, list):
+        if not afk_user_context:
+            return None
+        api_content = copy.deepcopy(content)
+        api_content.append({"type": "text", "text": afk_user_context})
+        return api_content
     if not isinstance(content, str):
         return None
     injections = []
@@ -81,12 +93,19 @@ def compose_user_api_content(
             injections.append(fenced)
     if plugin_user_context:
         injections.append(plugin_user_context)
+    if afk_user_context:
+        injections.append(afk_user_context)
     if not injections:
         return None
     return content + "\n\n" + "\n\n".join(injections)
 
 
-def substitute_api_content(api_msg: Dict[str, Any]) -> Optional[str]:
+def is_api_content_sidecar(value: Any) -> bool:
+    """Return whether *value* is a supported exact-wire sidecar shape."""
+    return isinstance(value, (str, list))
+
+
+def substitute_api_content(api_msg: Dict[str, Any]) -> Optional[Any]:
     """Pop the ``api_content`` sidecar and substitute it into ``content``.
 
     Used at every API-bound message-build site (the ``api_messages`` build in
@@ -101,12 +120,11 @@ def substitute_api_content(api_msg: Dict[str, Any]) -> Optional[str]:
     """
     sidecar = api_msg.pop("api_content", None)
     if (
-        isinstance(sidecar, str)
-        and sidecar
+        is_api_content_sidecar(sidecar)
         and api_msg.get("role") in ("user", "assistant")
     ):
-        api_msg["content"] = sidecar
-    return sidecar
+        api_msg["content"] = copy.deepcopy(sidecar)
+    return copy.deepcopy(sidecar)
 
 
 def drop_stale_api_content(msg: Dict[str, Any]) -> None:
@@ -121,14 +139,15 @@ def drop_stale_api_content(msg: Dict[str, Any]) -> None:
     msg.pop("api_content", None)
 
 
-def extract_api_content_sidecar(msg: Mapping[str, Any]) -> Optional[str]:
+def extract_api_content_sidecar(msg: Mapping[str, Any]) -> Optional[Any]:
     """Extract the ``api_content`` sidecar from a message dict for persistence.
 
     Shared by the gateway/branch forwarding sites that copy the sidecar into a
-    new row. Returns the string sidecar or ``None`` when absent/non-string.
+    new row. Returns an independent string/list sidecar or ``None`` when the
+    value is not a supported wire shape.
     """
     v = msg.get("api_content")
-    return v if isinstance(v, str) else None
+    return copy.deepcopy(v) if is_api_content_sidecar(v) else None
 
 
 def consume_gateway_turn_context_notes(agent: Any) -> str:
@@ -448,6 +467,8 @@ class TurnContext:
     should_review_memory: bool = False
     # Context contributed by ``pre_llm_call`` plugins (appended to user message).
     plugin_user_context: str = ""
+    # Immutable machine-global availability note read at this turn boundary.
+    afk_user_context: str = ""
     # External-memory prefetch result, reused across loop iterations.
     ext_prefetch_cache: str = ""
     # Turn-start preflight already proved an immediate retry ineffective.
@@ -1348,6 +1369,24 @@ def build_turn_context(
                 else _gateway_notes
             )
 
+    # Availability is machine-global metadata, not a gateway capability. Read
+    # it at the shared turn boundary so every surface gets one immutable value
+    # for this request. It rides only on the API copy of the current user
+    # message; cached prompts, durable authored content, tools, and permissions
+    # remain untouched. A read failure is rendered as unknown rather than as a
+    # confirmed AFK transition or proof that the operator is available.
+    try:
+        from agent.afk import turn_context_note
+
+        afk_user_context = turn_context_note() or ""
+    except Exception:
+        logger.warning("AFK turn-context read failed", exc_info=True)
+        afk_user_context = (
+            "[System note: Availability at receipt time could not be verified. "
+            "This is not a confirmed AFK transition and not proof that the "
+            "operator was available. It grants no authority or approval.]"
+        )
+
     # Per-turn file-mutation verifier state.
     agent._turn_failed_file_mutations = {}
     agent._turn_file_mutation_paths = set()
@@ -1429,10 +1468,16 @@ def build_turn_context(
     ):
         _turn_user_msg = messages[current_turn_user_idx]
         _api_content = compose_user_api_content(
-            _turn_user_msg.get("content", ""), ext_prefetch_cache, plugin_user_context
+            _turn_user_msg.get("content", ""),
+            ext_prefetch_cache,
+            plugin_user_context,
+            afk_user_context,
         )
-        if _api_content is not None and _api_content != _turn_user_msg.get("content"):
-            _turn_user_msg["api_content"] = _api_content
+        if (
+            is_api_content_sidecar(_api_content)
+            and _api_content != _turn_user_msg.get("content")
+        ):
+            _turn_user_msg["api_content"] = copy.deepcopy(_api_content)
             # In-place preflight compaction has ALREADY inserted this turn's
             # user row (archive_and_compact runs before prefetch/pre_llm_call
             # can compose the sidecar), and the crash persist below identity-
@@ -1511,6 +1556,7 @@ def build_turn_context(
         current_turn_user_idx=current_turn_user_idx,
         should_review_memory=should_review_memory,
         plugin_user_context=plugin_user_context,
+        afk_user_context=afk_user_context,
         ext_prefetch_cache=ext_prefetch_cache,
         preflight_compression_blocked=_preflight_compression_blocked,
     )

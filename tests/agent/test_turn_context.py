@@ -218,6 +218,134 @@ def test_user_message_preserves_platform_event_timestamp():
     assert ctx.messages[-1]["timestamp"] == 123.5
 
 
+def test_afk_context_is_api_only_and_does_not_widen_the_agent():
+    agent = _FakeAgent()
+    agent.tools = [{"type": "function", "function": {"name": "existing_tool"}}]
+    agent.valid_tool_names = {"existing_tool"}
+    tools_before = list(agent.tools)
+    names_before = set(agent.valid_tool_names)
+
+    with patch(
+        "agent.afk.turn_context_note",
+        return_value="[System note: operator was AFK at receipt time]",
+    ):
+        ctx = _build(agent)
+
+    user = ctx.messages[ctx.current_turn_user_idx]
+    assert user["content"] == "hello"
+    assert user["api_content"] == (
+        "hello\n\n[System note: operator was AFK at receipt time]"
+    )
+    assert agent._cached_system_prompt == "SYSTEM"
+    assert agent.tools == tools_before
+    assert agent.valid_tool_names == names_before
+
+
+def test_afk_context_is_read_fresh_at_each_turn_boundary(tmp_path, monkeypatch):
+    from agent import afk
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    committed = afk.mark_afk(message="private reason")
+    agent = _FakeAgent()
+
+    afk_ctx = _build(agent)
+    afk_wire = afk_ctx.messages[afk_ctx.current_turn_user_idx]["api_content"]
+    assert committed.transitioned_at in afk_wire
+    assert "private reason" not in afk_wire
+
+    afk.mark_returned()
+    available_ctx = _build(agent)
+    assert "api_content" not in available_ctx.messages[
+        available_ctx.current_turn_user_idx
+    ]
+
+
+def test_afk_transitions_do_not_mutate_cached_prompt_or_permissions(
+    tmp_path, monkeypatch
+):
+    from agent import afk
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    agent = _FakeAgent()
+    agent.tools = [{"type": "function", "function": {"name": "existing_tool"}}]
+    agent.valid_tool_names = {"existing_tool"}
+    cached_prompt = agent._cached_system_prompt
+    tools = agent.tools
+    valid_tool_names = agent.valid_tool_names
+
+    afk.mark_afk(message="private reason")
+    away = _build(agent)
+    afk.mark_returned()
+    returned = _build(agent)
+
+    assert away.active_system_prompt == cached_prompt
+    assert returned.active_system_prompt == cached_prompt
+    assert agent._cached_system_prompt == cached_prompt
+    assert agent.tools is tools
+    assert agent.valid_tool_names is valid_tool_names
+    assert set(agent.valid_tool_names) == {"existing_tool"}
+    assert "api_content" in away.messages[away.current_turn_user_idx]
+    assert "private reason" not in away.messages[away.current_turn_user_idx][
+        "api_content"
+    ]
+    assert "api_content" not in returned.messages[returned.current_turn_user_idx]
+
+
+def test_unreadable_afk_state_is_contextualized_as_unknown_not_confirmed():
+    agent = _FakeAgent()
+
+    with patch("agent.afk.turn_context_note", side_effect=OSError("unreadable")):
+        ctx = _build(agent)
+
+    wire = ctx.messages[ctx.current_turn_user_idx]["api_content"]
+    assert "could not be verified" in wire
+    assert "not a confirmed AFK transition" in wire
+    assert "not proof that the operator was available" in wire
+
+
+def test_corrupt_afk_state_does_not_invent_a_confirmed_transition(
+    tmp_path, monkeypatch
+):
+    from agent import afk
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    afk.state_path().write_bytes(b"\xff\xfeinvalid")
+
+    ctx = _build(_FakeAgent())
+    wire = ctx.messages[ctx.current_turn_user_idx]["api_content"]
+    assert "an unknown time" in wire
+    assert "no confirmed AFK transition" in wire
+
+
+def test_multimodal_afk_context_uses_an_independent_api_sidecar():
+    agent = _FakeAgent()
+    content = [
+        {"type": "text", "text": "describe this"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+    ]
+
+    with patch(
+        "agent.afk.turn_context_note",
+        return_value="[System note: operator was AFK at receipt time]",
+    ):
+        ctx = _build(
+            agent,
+            user_message=content,
+            summarize_user_message_for_log=lambda value: str(value),
+        )
+
+    user = ctx.messages[ctx.current_turn_user_idx]
+    assert user["content"] == content
+    assert user["api_content"][:-1] == content
+    assert user["api_content"][-1] == {
+        "type": "text",
+        "text": "[System note: operator was AFK at receipt time]",
+    }
+    assert user["api_content"] is not user["content"]
+    user["api_content"][0]["text"] = "wire-only mutation"
+    assert user["content"][0]["text"] == "describe this"
+
+
 # ── Trivial-prompt prefetch gate (PR #25350 salvage) ─────────────────────────
 #
 # The prologue is the ONLY place the per-turn synchronous
