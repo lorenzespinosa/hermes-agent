@@ -81,7 +81,9 @@ def _happy_eyeballs_create_connection(address: tuple[str, int], timeout: float |
         candidate = socket.socket(family, socktype, proto)
         try:
             if source_address is not None:
-                local_infos = socket.getaddrinfo(source_address[0], source_address[1], family=family, type=socktype)
+                # An empty host is the wildcard, as in the stock bind(), not a name to look up (#142908).
+                local_infos = socket.getaddrinfo(source_address[0] or None, source_address[1], family=family,
+                                                 type=socktype, flags=socket.AI_PASSIVE)
                 if not local_infos:
                     raise OSError(f"getaddrinfo returned no local {family} address for {source_address[0]}")
                 candidate.bind(local_infos[0][4])

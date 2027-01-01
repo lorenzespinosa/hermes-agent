@@ -554,6 +554,30 @@ class TestHappyEyeballsSocketConnect:
         assert clock[0] == hb._HAPPY_EYEBALLS_DELAY_SECONDS
         assert sockets[0].closed is True and sockets[1] is winner
 
+    @pytest.mark.parametrize(("family", "loopback", "wildcard"), [
+        (socket.AF_INET, "127.0.0.1", "0.0.0.0"), (socket.AF_INET6, "::1", "::")])
+    def test_empty_source_host_binds_the_wildcard_like_stock(self, monkeypatch, family, loopback, wildcard):
+        """``source_address=("", 0)`` (what paho-mqtt always passes) means "any local address" (#142908).
+        Looked up as a name it raises ``gaierror`` on glibc and binds loopback on macOS."""
+        _fresh_import()
+        bound = []
+
+        class RecordingSocket(socket.socket):
+            def bind(self, address):
+                super().bind(address)
+                bound.append(self.getsockname()[0])
+
+        with socket.socket(family) as listener:
+            try:
+                listener.bind((loopback, 0))
+            except OSError:
+                pytest.skip(f"no {loopback} on this host")
+            listener.listen(1)
+            monkeypatch.setattr(socket, "socket", RecordingSocket)
+            with socket.create_connection((loopback, listener.getsockname()[1]), 5, ("", 0)) as conn:
+                assert conn.getpeername()[0] == loopback
+        assert bound == [wildcard]
+
     def test_racer_bug_raises_instead_of_falling_back_to_the_serial_walk(self, monkeypatch):
         """A non-OSError from the racer is a bug in the racer, not a network outcome: it must
         surface, never silently reroute the connect through the serial stock walker (which
